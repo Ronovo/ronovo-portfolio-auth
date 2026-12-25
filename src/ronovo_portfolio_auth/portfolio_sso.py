@@ -2,10 +2,13 @@
 
 The app sends the player to the portfolio's /sso/authorize, which posts a short-lived token signed with the
 portfolio's private key back to the app's /sso/callback. The app checks it with PORTFOLIO_SSO_PUBLIC_KEY.
+The token only works in the browser that asked for it: that browser keeps a secret in a cookie, and the token
+carries the secret's hash, the state.
 Without PORTFOLIO_SSO_URL and PORTFOLIO_SSO_PUBLIC_KEY set, portfolio login is off and the app runs on its own.
 Both sides of the token, issue() for the portfolio and verify() for the apps, live here.
 """
 import base64
+import hashlib
 import os
 import secrets
 import time
@@ -13,15 +16,17 @@ from functools import lru_cache
 from typing import Optional
 from urllib.parse import urlencode
 
+from flask import abort, make_response, redirect, request, url_for
+
 ISSUER = "portfolio"
 TOKEN_SECONDS = 300
 CALLBACK_PATH = "sso/callback"
 APP_PARAM = "app"
 RETURN_PARAM = "return"
 STATE_PARAM = "state"
-NEXT_PARAM = "next"
+STATE_SECONDS = 600
 
-# Why a callback was refused: the state did not match (back button, double submit, expired session) or the
+# Why a callback was refused: the state did not match (back button, double submit, expired cookie) or the
 # token did not check out.
 LOGIN_EXPIRED = "expired"
 LOGIN_INVALID = "invalid"
@@ -43,12 +48,13 @@ def enabled() -> bool:
 
 
 def portfolio_url() -> str:
-    """The portfolio's address. Its /sso/me tells a page which portfolio account the browser is logged in to."""
-    return os.environ["PORTFOLIO_SSO_URL"].strip().rstrip("/")
+    """The portfolio's address, or "" when portfolio login is off. Its /sso/me tells a page which portfolio account the
+    browser is logged in to."""
+    return os.environ["PORTFOLIO_SSO_URL"].strip().rstrip("/") if enabled() else ""
 
 
-def new_state() -> str:
-    return secrets.token_urlsafe(16)
+def state_for(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
 
 
 def safe_next(target) -> Optional[str]:
@@ -86,57 +92,57 @@ def load_private_key(text: str):
     return serialization.load_der_private_key(base64.b64decode(text), password=None)
 
 
-def issue(key, app_id: str, user_id, username: str, seconds: int = TOKEN_SECONDS) -> str:
-    """A login token for one app, signed by the portfolio."""
+def issue(key, app_id: str, user_id, username: str, state: str, seconds: int = TOKEN_SECONDS) -> str:
+    """A login token for one app and the browser that sent state, signed by the portfolio."""
     import jwt
     now = int(time.time())
     claims = {"iss": ISSUER, "aud": app_id, "sub": str(user_id), "name": username, "iat": now, "exp": now + seconds,
-              "jti": secrets.token_urlsafe(8)}
+              "state": state, "jti": secrets.token_urlsafe(8)}
     return jwt.encode(claims, key, algorithm="RS256")
 
 
-def verify(token: str, app_id: str) -> Optional[dict]:
-    """The portfolio account ({"sub", "username"}) a token was issued to for this app, or None"""
+def verify(token: str, app_id: str, state: str) -> Optional[dict]:
+    """The portfolio account ({"sub", "username"}) a token was issued to for this app and state, or None"""
     if not enabled() or not token:
         return None
     import jwt
     try:
         claims = jwt.decode(token, _public_key(os.environ["PORTFOLIO_SSO_PUBLIC_KEY"].strip()), algorithms=["RS256"],
-                            audience=app_id, issuer=ISSUER, options={"require": ["exp", "iss", "aud", "sub"]})
+                            audience=app_id, issuer=ISSUER, options={"require": ["exp", "iss", "aud", "sub", "state"]})
     except (jwt.InvalidTokenError, ValueError):
+        return None
+    if not claims["sub"] or claims["state"] != state:
         return None
     return {"sub": claims["sub"], "username": claims.get("name", "")}
 
 
-def add_flask_routes(app, app_id: str, on_login, on_error=None):
+def add_flask_routes(app, app_id: str, on_login, on_error) -> None:
     """Adds /sso/login and /sso/callback to a Flask app.
 
-    on_login(account, next_path) runs once a token checks out and returns the response. next_path is the
-    same-site path /sso/login was given as ?next=, or None. on_error(reason) returns the response for a refused
-    callback, with reason LOGIN_EXPIRED or LOGIN_INVALID; without it the callback answers 400."""
-    from flask import abort, redirect, request, session, url_for
-
-    def refuse(reason):
-        return on_error(reason) if on_error else abort(400)
+    on_login(account) runs once a token checks out, and on_error(reason) for a refused callback, with reason
+    LOGIN_EXPIRED or LOGIN_INVALID. Each returns the response."""
+    cookie = f"{app_id.replace('-', '_')}_sso_state"
 
     @app.get("/sso/login")
     def sso_login():
         if not enabled():
             abort(404)
-        session["portfolio_state"] = state = new_state()
-        session.pop("portfolio_next", None)
-        next_path = safe_next(request.args.get(NEXT_PARAM))
-        if next_path:
-            session["portfolio_next"] = next_path
-        return redirect(authorize_url(app_id, url_for("sso_callback", _external=True), state))
+        secret = secrets.token_urlsafe(32)
+        response = redirect(authorize_url(app_id, url_for("sso_callback", _external=True), state_for(secret)))
+        response.set_cookie(cookie, secret, max_age=STATE_SECONDS, path="/sso", httponly=True, samesite="Lax",
+                            secure=app.config["SESSION_COOKIE_SECURE"])
+        return response
+
+    def finish_login():
+        state = state_for(request.cookies.get(cookie, ""))
+        if cookie not in request.cookies or not secrets.compare_digest(
+                state.encode(), request.form.get(STATE_PARAM, "").encode()):
+            return on_error(LOGIN_EXPIRED)
+        account = verify(request.form.get("token", ""), app_id, state)
+        return on_error(LOGIN_INVALID) if account is None else on_login(account)
 
     @app.post("/" + CALLBACK_PATH)
     def sso_callback():
-        state = session.pop("portfolio_state", None)
-        next_path = session.pop("portfolio_next", None)
-        if state is None or not secrets.compare_digest(state.encode(), request.form.get(STATE_PARAM, "").encode()):
-            return refuse(LOGIN_EXPIRED)
-        account = verify(request.form.get("token", ""), app_id)
-        if account is None:
-            return refuse(LOGIN_INVALID)
-        return on_login(account, next_path)
+        response = make_response(finish_login())
+        response.delete_cookie(cookie, path="/sso")
+        return response

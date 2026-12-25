@@ -1,13 +1,20 @@
+import json
 import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import jwt
 import pytest
-from flask import Flask, jsonify, redirect
+from flask import Flask, redirect
 
 from ronovo_portfolio_auth import portfolio_sso
 
 KEY, PUBLIC_KEY = portfolio_sso.new_key_pair()
 APP_ID = "test-app"
+SECRET = "kept by the browser"
+STATE = portfolio_sso.state_for(SECRET)
+COOKIE = "test_app_sso_state"
+SAMPLES = json.loads(Path(__file__).with_name("portfolio_tokens.json").read_text(encoding="utf-8"))
 
 
 @pytest.fixture(autouse=True)
@@ -16,31 +23,41 @@ def sso_env(monkeypatch):
     monkeypatch.setenv("PORTFOLIO_SSO_PUBLIC_KEY", PUBLIC_KEY)
 
 
-def make_app(on_error=None):
+@pytest.fixture
+def app():
     app = Flask(__name__)
-    app.config.update(SECRET_KEY="test", TESTING=True)
+    app.config.update(TESTING=True)
     app.logins = []
 
-    def on_login(account, next_path):
-        app.logins.append((account, next_path))
-        return redirect(next_path or "/home")
+    def on_login(account):
+        app.logins.append(account)
+        return redirect("/home")
 
-    portfolio_sso.add_flask_routes(app, APP_ID, on_login, on_error)
+    portfolio_sso.add_flask_routes(app, APP_ID, on_login, lambda reason: redirect(f"/login?error={reason}"))
     return app
 
 
-def token(app_id=APP_ID, **claims):
-    return portfolio_sso.issue(KEY, app_id, 7, "player", **claims)
+@pytest.fixture
+def client(app):
+    return app.test_client()
+
+
+def token(app_id=APP_ID, state=STATE, user_id=7, **claims):
+    return portfolio_sso.issue(KEY, app_id, user_id, "player", state, **claims)
 
 
 def unsigned_claims(**claims):
-    return {"iss": "portfolio", "aud": APP_ID, "sub": "7", "exp": int(time.time()) + 60, **claims}
+    return {"iss": "portfolio", "aud": APP_ID, "sub": "7", "state": STATE, "exp": int(time.time()) + 60, **claims}
 
 
-def start_login(client, **query):
-    response = client.get("/sso/login", query_string=query)
-    with client.session_transaction() as session:
-        return response, session.get("portfolio_state")
+def start_login(client):
+    """The state /sso/login sends to the portfolio."""
+    response = client.get("/sso/login")
+    return parse_qs(urlsplit(response.location).query)["state"][0]
+
+
+def call_back(client, state, login_token):
+    return client.post("/sso/callback", data={"state": state, "token": login_token}).location
 
 
 def test_enabled_needs_both_settings(monkeypatch):
@@ -53,15 +70,21 @@ def test_portfolio_url_drops_the_trailing_slash():
     assert portfolio_sso.portfolio_url() == "https://portfolio.example"
 
 
+def test_there_is_no_portfolio_url_when_the_login_is_off(monkeypatch):
+    monkeypatch.delenv("PORTFOLIO_SSO_URL")
+    assert portfolio_sso.portfolio_url() == ""
+
+
 def test_key_pair_round_trips_through_env_text():
     loaded = portfolio_sso.load_private_key(portfolio_sso.private_key_text(KEY))
-    assert portfolio_sso.verify(portfolio_sso.issue(loaded, APP_ID, 1, "a"), APP_ID) == {"sub": "1", "username": "a"}
+    assert portfolio_sso.verify(portfolio_sso.issue(loaded, APP_ID, 1, "a", STATE), APP_ID, STATE) == {"sub": "1", "username": "a"}
 
 
 def test_issue_signs_the_expected_claims():
     claims = jwt.decode(token(), KEY.public_key(), algorithms=["RS256"], audience=APP_ID, issuer="portfolio")
     assert claims["sub"] == "7"
     assert claims["name"] == "player"
+    assert claims["state"] == STATE
     assert claims["exp"] - claims["iat"] == portfolio_sso.TOKEN_SECONDS
 
 
@@ -74,22 +97,36 @@ def test_two_tokens_for_one_login_are_never_the_same():
     "not.a.token",
     token(app_id="other-app"),
     token(seconds=-1),
+    token(user_id=""),
+    token(state=portfolio_sso.state_for("another browser")),
     jwt.encode(unsigned_claims(iss="someone"), KEY, algorithm="RS256"),
     jwt.encode({k: v for k, v in unsigned_claims().items() if k != "sub"}, KEY, algorithm="RS256"),
+    jwt.encode({k: v for k, v in unsigned_claims().items() if k != "state"}, KEY, algorithm="RS256"),
     jwt.encode(unsigned_claims(), "shared secret long enough for sha256 hmac", algorithm="HS256"),
 ])
 def test_verify_refuses_bad_tokens(bad):
-    assert portfolio_sso.verify(bad, APP_ID) is None
+    assert portfolio_sso.verify(bad, APP_ID, STATE) is None
+
+
+def test_the_sample_tokens_match_what_verify_does(monkeypatch):
+    monkeypatch.setenv("PORTFOLIO_SSO_PUBLIC_KEY", SAMPLES["publicKey"])
+    state = portfolio_sso.state_for(SAMPLES["secret"])
+    assert state == SAMPLES["state"]
+    for name, sample in SAMPLES["accepted"].items():
+        account = {"sub": sample["sub"], "username": sample["username"]}
+        assert portfolio_sso.verify(sample["token"], SAMPLES["appId"], state) == account, name
+    for name, sample in SAMPLES["refused"].items():
+        assert portfolio_sso.verify(sample, SAMPLES["appId"], state) is None, name
 
 
 def test_verify_is_off_without_the_settings(monkeypatch):
     monkeypatch.delenv("PORTFOLIO_SSO_URL")
-    assert portfolio_sso.verify(token(), APP_ID) is None
+    assert portfolio_sso.verify(token(), APP_ID, STATE) is None
 
 
 def test_verify_tolerates_a_missing_name():
     unnamed = jwt.encode(unsigned_claims(), KEY, algorithm="RS256")
-    assert portfolio_sso.verify(unnamed, APP_ID) == {"sub": "7", "username": ""}
+    assert portfolio_sso.verify(unnamed, APP_ID, STATE) == {"sub": "7", "username": ""}
 
 
 @pytest.mark.parametrize("target, expected", [
@@ -110,88 +147,63 @@ def test_safe_next_keeps_only_paths_on_this_site(target, expected):
     assert portfolio_sso.safe_next(target) == expected
 
 
-def test_login_sends_the_browser_to_the_portfolio():
-    client = make_app().test_client()
-    response, state = start_login(client)
-    assert response.status_code == 302
-    assert response.headers["Location"] == portfolio_sso.authorize_url(
-        APP_ID, "http://localhost/sso/callback", state)
+def test_login_sends_the_browser_to_the_portfolio(client):
+    response = client.get("/sso/login")
+    cookie = client.get_cookie(COOKIE, path="/sso")
+    assert cookie.http_only and cookie.same_site == "Lax" and not cookie.secure
+    assert response.location == portfolio_sso.authorize_url(
+        APP_ID, "http://localhost/sso/callback", portfolio_sso.state_for(cookie.value))
+    assert cookie.value not in response.location
 
 
-def test_login_is_off_without_the_settings(monkeypatch):
+def test_the_login_cookie_is_https_only_when_the_apps_own_cookie_is(app, client):
+    app.config["SESSION_COOKIE_SECURE"] = True
+    assert "Secure" in client.get("/sso/login").headers["Set-Cookie"]
+
+
+def test_login_is_off_without_the_settings(client, monkeypatch):
     monkeypatch.delenv("PORTFOLIO_SSO_URL")
-    assert make_app().test_client().get("/sso/login").status_code == 404
+    assert client.get("/sso/login").status_code == 404
 
 
-def test_callback_logs_the_account_in():
-    app = make_app()
-    client = app.test_client()
-    _, state = start_login(client)
-    response = client.post("/sso/callback", data={"state": state, "token": token()})
-    assert response.headers["Location"] == "/home"
-    assert app.logins == [({"sub": "7", "username": "player"}, None)]
+def test_callback_logs_the_account_in(app, client):
+    state = start_login(client)
+    assert call_back(client, state, token(state=state)) == "/home"
+    assert app.logins == [{"sub": "7", "username": "player"}]
 
 
-def test_callback_keeps_the_next_path():
-    app = make_app()
-    client = app.test_client()
-    _, state = start_login(client, next="/table/3")
-    response = client.post("/sso/callback", data={"state": state, "token": token()})
-    assert response.headers["Location"] == "/table/3"
-    assert app.logins[0][1] == "/table/3"
-
-
-def test_login_forgets_a_next_path_it_cannot_use():
-    app = make_app()
-    client = app.test_client()
-    start_login(client, next="/table/3")
-    _, state = start_login(client, next="https://evil.example/")
-    client.post("/sso/callback", data={"state": state, "token": token()})
-    assert app.logins[0][1] is None
-
-
-@pytest.mark.parametrize("data", [
-    {"state": "wrong", "token": token()},
-    {"token": token()},
-])
-def test_callback_refuses_a_wrong_state(data):
-    client = make_app().test_client()
+def test_callback_refuses_a_state_this_browser_did_not_send(app, client):
     start_login(client)
-    assert client.post("/sso/callback", data=data).status_code == 400
-
-
-def test_callback_refuses_without_a_login_in_progress():
-    app = make_app()
-    assert app.test_client().post("/sso/callback", data={"state": "s", "token": token()}).status_code == 400
+    assert call_back(client, STATE, token()) == "/login?error=expired"
+    assert client.post("/sso/callback", data={"token": token()}).location == "/login?error=expired"
+    assert call_back(client, "caf\u00e9", token()) == "/login?error=expired"
     assert app.logins == []
 
 
-def test_callback_refuses_a_second_submit():
-    app = make_app()
-    client = app.test_client()
-    _, state = start_login(client)
-    data = {"state": state, "token": token()}
-    client.post("/sso/callback", data=data)
-    assert client.post("/sso/callback", data=data).status_code == 400
+def test_callback_refuses_without_a_login_in_progress(app, client):
+    blank = portfolio_sso.state_for("")
+    assert call_back(client, blank, token(state=blank)) == "/login?error=expired"
+    assert app.logins == []
+
+
+def test_a_token_only_works_once_and_only_in_the_browser_it_was_made_for(app, client):
+    state = start_login(client)
+    login_token = token(state=state)
+    thief = app.test_client()
+    assert call_back(thief, start_login(thief), login_token) == "/login?error=invalid"
+    assert call_back(thief, state, login_token) == "/login?error=expired"
+    assert app.logins == []
+    assert call_back(client, state, login_token) == "/home"
+    assert call_back(client, state, login_token) == "/login?error=expired"
     assert len(app.logins) == 1
 
 
-def test_callback_refuses_a_bad_token():
-    client = make_app().test_client()
-    _, state = start_login(client)
-    assert client.post("/sso/callback", data={"state": state, "token": token(app_id="other")}).status_code == 400
+def test_callback_refuses_a_bad_token(app, client):
+    state = start_login(client)
+    assert call_back(client, state, token(app_id="other", state=state)) == "/login?error=invalid"
+    assert client.get_cookie(COOKIE, path="/sso") is None
+    assert app.logins == []
 
 
 def test_every_refusal_has_a_message():
     assert set(portfolio_sso.LOGIN_MESSAGES) == {portfolio_sso.LOGIN_EXPIRED, portfolio_sso.LOGIN_INVALID}
-
-
-def test_on_error_answers_refused_callbacks():
-    app = make_app(on_error=lambda reason: (jsonify(reason=reason), 409))
-    client = app.test_client()
-    assert client.post("/sso/callback", data={"state": "s", "token": token()}).get_json() == {"reason": "expired"}
-    _, state = start_login(client)
-    response = client.post("/sso/callback", data={"state": state, "token": "junk"})
-    assert response.status_code == 409
-    assert response.get_json() == {"reason": "invalid"}
-    assert app.logins == []

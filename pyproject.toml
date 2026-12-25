@@ -1,13 +1,13 @@
 [project]
 name = "ronovo-portfolio-auth"
-version = "1.2.1"
-description = "Portfolio login and security questions shared by the Ronovo portfolio apps."
+version = "2.0.0"
+description = "Accounts, logins and portfolio login shared by the Ronovo portfolio apps."
 license = "BSD-2-Clause"
 requires-python = ">=3.10"
-dependencies = ["pyjwt[crypto]>=2.8"]
+dependencies = ["flask>=3", "pyjwt[crypto]>=2.8"]
 
 [project.optional-dependencies]
-dev = ["flask>=3", "pytest>=8"]
+dev = ["pytest>=8"]
 
 [build-system]
 requires = ["setuptools>=77"]
