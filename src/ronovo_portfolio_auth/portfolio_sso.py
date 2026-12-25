@@ -11,7 +11,7 @@ import secrets
 import time
 from functools import lru_cache
 from typing import Optional
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 ISSUER = "portfolio"
 TOKEN_SECONDS = 300
@@ -54,9 +54,8 @@ def new_state() -> str:
 def safe_next(target) -> Optional[str]:
     """target when it is a path on this site, so a link can't bounce a login elsewhere; otherwise None"""
     target = target or ""
-    parts = urlsplit(target)
-    on_site = (target.startswith("/") and target.isprintable() and "\\" not in target
-               and not parts.scheme and not parts.netloc)
+    on_site = (target.startswith("/") and not target.startswith("//") and target.isprintable()
+               and "\\" not in target)
     return target if on_site else None
 
 

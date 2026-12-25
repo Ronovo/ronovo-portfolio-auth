@@ -1,6 +1,6 @@
 [project]
 name = "ronovo-portfolio-auth"
-version = "1.2.0"
+version = "1.2.1"
 description = "Portfolio login and security questions shared by the Ronovo portfolio apps."
 license = "BSD-2-Clause"
 requires-python = ">=3.10"
